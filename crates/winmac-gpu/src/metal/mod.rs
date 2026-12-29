@@ -1149,6 +1149,9 @@ impl Metal {
         };
         // SAFETY: the entry's struct; the bridge copies the pixels before the call returns.
         unsafe { self.bridge.call(Call::Panel, &mut args) };
+        if args.ok == 0 {
+            crate::overlay::mods::put_back(change);
+        }
     }
 
     pub(crate) fn pad_audio(&self, block: &mut crate::dualsense::PadAudio) {

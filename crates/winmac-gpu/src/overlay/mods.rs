@@ -67,7 +67,7 @@ struct Mesh {
     clip: [f32; 4],
 }
 
-/// What the bridge shows: `pixels` (BGRA8, straight) at `x`, `y` of a frame of `frame` pixels.
+/// What the bridge shows: `pixels` (BGRA8, premultiplied, so that stretching mixes them right) at `x`, `y` of a frame of `frame` pixels.
 pub(crate) struct Picture {
     pub(crate) x: u32,
     pub(crate) y: u32,
@@ -110,8 +110,13 @@ pub fn table() -> String {
 pub(crate) fn presented(size: (u64, u64), window: usize) {
     let (w, h) = (size.0 as u32, size.1 as u32);
     let by = h.div_ceil(MOST_HEIGHT).max(1);
-    SIZE.store(u64::from(w / by) << 32 | u64::from(h / by), Ordering::Relaxed);
     WINDOW.store(window, Ordering::Relaxed);
+    let size = if w / by == 0 || h / by == 0 { 0 } else { u64::from(w / by) << 32 | u64::from(h / by) };
+    if SIZE.swap(size, Ordering::Relaxed) == 0 && size != 0 {
+        // A frame may have waited for it. Under the lock, so that the thread is not between its look and its sleep.
+        let _state = lock(&STATE);
+        READY.notify_one();
+    }
 }
 
 /// Whether [`take`] has something.
@@ -122,6 +127,15 @@ pub(crate) fn wanted() -> bool {
 pub(crate) fn take() -> Option<Option<Picture>> {
     CHANGED.store(false, Ordering::Release);
     lock(&DRAWN).take()
+}
+
+/// `change` again at the next present, as the bridge had no room for it; not if there is a newer one.
+pub(crate) fn put_back(change: Option<Picture>) {
+    let mut drawn = lock(&DRAWN);
+    if drawn.is_none() {
+        *drawn = Some(change);
+        CHANGED.store(true, Ordering::Release);
+    }
 }
 
 /// What the bridge must hear of the pointer, if that changed. From each present.
@@ -241,17 +255,21 @@ unsafe extern "system" fn end() {
 fn draw_frames() {
     let mut empty = true;
     loop {
-        let meshes = {
+        let (meshes, size) = {
             let mut state = lock(&STATE);
             loop {
-                if let Some(ready) = state.as_mut().and_then(|s| s.ready.take()) {
-                    break ready;
+                // Before the first present there is no size to draw for: the frame waits (`presented`).
+                let size = frame();
+                if size != (0, 0)
+                    && let Some(ready) = state.as_mut().and_then(|s| s.ready.take())
+                {
+                    break (ready, size);
                 }
                 state = READY.wait(state).unwrap_or_else(PoisonError::into_inner);
             }
         };
         let started = std::time::Instant::now();
-        let picture = raster(&meshes, frame());
+        let picture = raster(&meshes, size);
         if picture.is_none() && empty {
             continue;
         }
@@ -265,15 +283,15 @@ fn draw_frames() {
     }
 }
 
-/// The pixels `[x0, y0, x1, y1)` a mesh can touch.
+/// The pixels `[x0, y0, x1, y1)` a mesh can touch: those with their middle in its clip rectangle.
 fn bounds(mesh: &Mesh, frame: (u32, u32)) -> Option<[u32; 4]> {
     let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
     for v in &mesh.vertices {
         b = [b[0].min(v.x), b[1].min(v.y), b[2].max(v.x), b[3].max(v.y)];
     }
     let [cx, cy, cw, ch] = mesh.clip;
-    let low = |a: f32, c: f32| a.max(c).max(0.0).floor() as u32;
-    let high = |a: f32, c: f32, most: u32| a.min(c).ceil().clamp(0.0, most as f32) as u32;
+    let low = |a: f32, c: f32| a.floor().max((c - 0.5).ceil()).max(0.0) as u32;
+    let high = |a: f32, c: f32, most: u32| a.ceil().min((c - 0.5).ceil()).clamp(0.0, most as f32) as u32;
     let b = [low(b[0], cx), low(b[1], cy), high(b[2], cx + cw, frame.0), high(b[3], cy + ch, frame.1)];
     (b[0] < b[2] && b[1] < b[3]).then_some(b)
 }
@@ -284,34 +302,35 @@ fn raster(meshes: &[Mesh], frame: (u32, u32)) -> Option<Picture> {
         [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
     })?;
     let (width, height) = ((all[2] - all[0]) as usize, (all[3] - all[1]) as usize);
-    // Premultiplied while drawing.
     let mut pixels = vec![[0f32; 4]; width * height];
     let mut bytes = vec![0u8; width * height * 4];
     let rows = height.div_ceil(THREADS);
-    std::thread::scope(|scope| {
-        for (i, (band, out)) in pixels.chunks_mut(rows * width).zip(bytes.chunks_mut(rows * width * 4)).enumerate() {
-            let boxes = &boxes;
-            scope.spawn(move || {
-                let top = all[1] + (i * rows) as u32;
-                for (mesh, bounds) in meshes.iter().zip(boxes) {
-                    if let Some(b) = bounds {
-                        draw(mesh, *b, band, (all[0], top), width);
-                    }
+    let bands = Mutex::new(pixels.chunks_mut(rows * width).zip(bytes.chunks_mut(rows * width * 4)).enumerate());
+    let work = || {
+        loop {
+            let Some((i, (band, out))) = lock(&bands).next() else { break };
+            let top = all[1] + (i * rows) as u32;
+            for (mesh, bounds) in meshes.iter().zip(&boxes) {
+                if let Some(b) = bounds {
+                    draw(mesh, *b, band, (all[0], top), width);
                 }
-                for (p, o) in band.iter().zip(out.as_chunks_mut::<4>().0) {
-                    let a = p[3];
-                    if a > 0.0 {
-                        let byte = |v: f32| (v * 255.0 + 0.5) as u8;
-                        *o = [byte(p[2] / a), byte(p[1] / a), byte(p[0] / a), byte(a)];
-                    }
-                }
-            });
+            }
+            for (p, o) in band.iter().zip(out.as_chunks_mut::<4>().0) {
+                *o = [p[2], p[1], p[0], p[3]].map(|v| (v * 255.0 + 0.5) as u8);
+            }
         }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..THREADS {
+            // One that cannot be made leaves its share to the others.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+        }
+        work();
     });
     Some(Picture { x: all[0], y: all[1], width: width as u32, height: height as u32, frame, pixels: bytes })
 }
 
-/// Draws `mesh` inside `bounds` into `band`, rows of `width` pixels whose first is `origin`.
+/// Draws `mesh` inside `bounds` into `band` (premultiplied), rows of `width` pixels whose first is `origin`.
 fn draw(mesh: &Mesh, bounds: [u32; 4], band: &mut [[f32; 4]], origin: (u32, u32), width: usize) {
     let bottom = origin.1 + (band.len() / width) as u32;
     let (y0, y1) = (bounds[1].max(origin.1), bounds[3].min(bottom));
@@ -442,6 +461,64 @@ mod tests {
         let p = raster(&[quad(0.0, 0.0, 8.0, 8.0, [1.0, 0.0, 0.0, 1.0]), over], (8, 8)).unwrap();
         assert_eq!(at(&p, 1, 1), [0, 0, 255, 255]);
         assert_eq!(at(&p, 6, 6), [153, 0, 102, 255]);
+    }
+
+    #[test]
+    fn a_clip_takes_the_pixels_with_their_middle_in_it() {
+        for (clip, x, width) in [([4.9, 0.0, 2.0, 8.0], 5, 2), ([4.0, 0.0, 2.0, 8.0], 4, 2), ([4.5, 0.0, 1.0, 8.0], 4, 1)] {
+            let mut q = quad(0.0, 0.0, 8.0, 8.0, [1.0; 4]);
+            q.clip = clip;
+            let p = raster(&[q], (8, 8)).unwrap();
+            assert_eq!((p.x, p.width), (x, width), "{clip:?}");
+            assert!(p.pixels.iter().all(|b| *b == 255));
+        }
+        let mut q = quad(0.0, 0.0, 8.0, 8.0, [1.0; 4]);
+        q.clip = [4.6, 0.0, 0.8, 8.0];
+        assert!(raster(&[q], (8, 8)).is_none(), "between two middles");
+    }
+
+    #[test]
+    fn a_picture_is_premultiplied() {
+        let p = raster(&[quad(0.0, 0.0, 2.0, 2.0, [1.0, 0.5, 0.0, 0.4])], (2, 2)).unwrap();
+        assert_eq!(at(&p, 0, 0), [0, 51, 102, 102]);
+    }
+
+    /// The only test with the thread and its statics.
+    #[test]
+    fn a_frame_waits_for_a_size_and_for_room_in_the_bridge() {
+        let drawn = || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !wanted() {
+                assert!(std::time::Instant::now() < until, "nothing drawn");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            take().unwrap()
+        };
+        let send = |x1: f32| {
+            let q = quad(0.0, 0.0, x1, 4.0, [1.0; 4]);
+            // SAFETY: the mesh's own vectors, with their lengths.
+            unsafe {
+                begin();
+                mesh(0, q.vertices.as_ptr(), 4, q.indices.as_ptr(), 6, q.clip.as_ptr());
+                end();
+            }
+        };
+        send(4.0);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!wanted(), "no size yet");
+        presented((0, 0), 0);
+        presented((64, 32), 0);
+        let first = drawn();
+        assert_eq!(first.as_ref().map(|p| (p.width, p.frame)), Some((4, (64, 32))));
+        put_back(first);
+        let again = drawn();
+        assert_eq!(again.as_ref().map(|p| p.width), Some(4));
+        send(6.0);
+        while !wanted() {
+            std::thread::yield_now();
+        }
+        put_back(again);
+        assert_eq!(drawn().map(|p| p.width), Some(6), "the newer one stays");
     }
 
     #[test]

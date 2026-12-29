@@ -1682,7 +1682,7 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //         1: the frame-rate counter (0 off, 1 on, 2 as WINMAC_METAL_FPS_OVERLAY says);
 //         2: the present filter (0 nearest, 1 linear, 2 MetalFX spatial, 3 as WINMAC_METAL_PRESENT_FILTER says);
 //         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as WINMAC_METALFX_FG_CLEAN says).
-//   Place 3 is the mods' overlay (crates/winmac-gpu/src/overlay/mods.rs): its texels have alpha and are blended;
+//   Place 3 is the mods' overlay (crates/winmac-gpu/src/overlay/mods.rs): its texels have premultiplied alpha and are blended;
 //   `inset` is where it lies (x, y in the low and high half) in a frame of `value` (width, height) stretched over the picture.
 //   op 3: whether the mods want the pointer (`value`): the mouse look lets go of it meanwhile.
 #define PANELS 4
@@ -1804,16 +1804,16 @@ static void draw_panels(id<MTLRenderCommandEncoder> encoder, MTLViewport viewpor
         u.rect[3] = h;
         u.inv_target[0] = tw > 0.0f ? 1.0f / tw : 0.0f;
         u.inv_target[1] = th > 0.0f ? 1.0f / th : 0.0f;
-        int modded = place == 3 && mod_pipeline;
+        id<MTLRenderPipelineState> mods = place == 3 ? mod_pipeline_now() : nil;
         if (place == 3) {
             float fw = (float)(uint32_t)pframe[i], fh = (float)(uint32_t)(pframe[i] >> 32);
-            if (!modded || fw <= 0.0f || fh <= 0.0f) continue;
+            if (!mods || fw <= 0.0f || fh <= 0.0f) continue;
             u.rect[0] = (float)(uint32_t)pinset[i];
             u.rect[1] = (float)(uint32_t)(pinset[i] >> 32);
             u.inv_target[0] = 1.0f / fw;
             u.inv_target[1] = 1.0f / fh;
         }
-        [encoder setRenderPipelineState:modded ? mod_pipeline : panel_pipeline];
+        [encoder setRenderPipelineState:mods ?: panel_pipeline];
         [encoder setVertexBytes:&u length:sizeof u atIndex:0];
         [encoder setFragmentTexture:t atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];

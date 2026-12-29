@@ -461,10 +461,10 @@ static void mtl4_draw_panels(
         u.rect[3] = h;
         u.inv_target[0] = tw > 0.0f ? 1.0f / tw : 0.0f;
         u.inv_target[1] = th > 0.0f ? 1.0f / th : 0.0f;
-        int modded = place == 3 && mod_pipeline;
+        id<MTLRenderPipelineState> mods = place == 3 ? mod_pipeline_now() : nil;
         if (place == 3) {
             float fw = (float)(uint32_t)pframe[i], fh = (float)(uint32_t)(pframe[i] >> 32);
-            if (!modded || fw <= 0.0f || fh <= 0.0f) continue;
+            if (!mods || fw <= 0.0f || fh <= 0.0f) continue;
             u.rect[0] = (float)(uint32_t)pinset[i];
             u.rect[1] = (float)(uint32_t)(pinset[i] >> 32);
             u.inv_target[0] = 1.0f / fw;
@@ -472,7 +472,7 @@ static void mtl4_draw_panels(
         }
         uint64_t ua = mtl4_pres_push(ubuf, uused, &u, sizeof(u), retain, unres);
         if (!ua) continue;
-        [renc setRenderPipelineState:modded ? mod_pipeline : panel_pipeline];
+        [renc setRenderPipelineState:mods ?: panel_pipeline];
         [at_v setAddress:ua atIndex:0];
         [at_f setTexture:t.gpuResourceID atIndex:0];
         [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];

@@ -99,7 +99,7 @@ static NTSTATUS make_layer(void *p)
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with WINMAC_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline;
+static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline, mod_pipeline;
 // Drawn linear: when asked for (`filter` 1), or when MetalFX (2) made no `scaled` picture (it cannot shrink) and the
 // sizes differ. The frame generation guards read linear then too (`filter != 0`), so real and made frames match.
 static BOOL present_linear(int filter, id<MTLTexture> plane, id<MTLTexture> scaled, MTLViewport viewport)
@@ -459,6 +459,13 @@ static NSString *const PRESENT_SOURCE = @
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv), size - 1);\n"
     "    return float4(out_colour(plane.read(at).rgb), 1);\n"
+    "}\n"
+    // The mods' overlay, blended by its own alpha and stretched over the picture.
+    "fragment float4 mod_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
+    "    constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::linear);\n"
+    "    float4 c = plane.sample(s, v.uv);\n"
+    "    if (c.a <= 0.0f) discard_fragment();\n"
+    "    return float4(out_colour(c.rgb), c.a);\n"
     "}\n";
 
 // What the environment asks for; the settings menu changes `fps_overlay_on` while the title runs (entry 18).
@@ -868,6 +875,8 @@ static id<MTLRenderPipelineState> make_present_pipeline(int pq)
     d.vertexFunction = [library newFunctionWithName:@"fps_hud_vertex"];
     d.fragmentFunction = [library newFunctionWithName:@"fps_hud_fragment"];
     fps_hud_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    d.fragmentFunction = [library newFunctionWithName:@"mod_fragment"];
+    mod_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     // The layer's own panels (entry 18): the counter's rectangle, a texture's texels in it.
     d.fragmentFunction = [library newFunctionWithName:@"panel_fragment"];
     d.colorAttachments[0].blendingEnabled = NO;

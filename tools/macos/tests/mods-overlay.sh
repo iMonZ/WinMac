@@ -44,29 +44,41 @@ int main(void)
         [picture replaceRegion:MTLRegionMake2D(0, 0, SIDE, SIDE) mipmapLevel:0 withBytes:from bytesPerRow:SIDE * 4];
         t.width = SHOWN; t.height = SHOWN; t.usage = MTLTextureUsageRenderTarget;
         id<MTLTexture> to = [device newTextureWithDescriptor:t];
-        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
-        pass.colorAttachments[0].texture = to;
-        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-        pass.colorAttachments[0].clearColor = MTLClearColorMake(1, 1, 1, 1);
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
-        id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
-        struct fps_hud_uniform u = { .rect = { 0, 0, SIDE, SIDE }, .inv_target = { 1.0f / SIDE, 1.0f / SIDE } };
-        [encoder setRenderPipelineState:pipeline];
-        [encoder setVertexBytes:&u length:sizeof u atIndex:0];
-        [encoder setFragmentTexture:picture atIndex:0];
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-        [encoder endEncoding];
-        [commands commit];
-        [commands waitUntilCompleted];
-        assert(commands.status == MTLCommandBufferStatusCompleted);
-        [to getBytes:shown bytesPerRow:SHOWN * 4 fromRegion:MTLRegionMake2D(0, 0, SHOWN, SHOWN) mipmapLevel:0];
-        // White over white is white, at the soft edge too.
-        for (int i = 0; i < SHOWN * SHOWN; i++)
-            if (shown[i][1] < 253) {
-                fprintf(stderr, "a dark edge: %d at %d, %d\n", shown[i][1], i % SHOWN, i / SHOWN);
-                return 1;
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        // Over white nothing may be darker, at the soft edge either. Over black the picture itself must be there.
+        for (int white = 1; white >= 0; white--) {
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+            pass.colorAttachments[0].texture = to;
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(white, white, white, 1);
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLCommandBuffer> commands = [queue commandBuffer];
+            id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+            struct fps_hud_uniform u = { .rect = { 0, 0, SIDE, SIDE }, .inv_target = { 1.0f / SIDE, 1.0f / SIDE } };
+            [encoder setRenderPipelineState:pipeline];
+            [encoder setVertexBytes:&u length:sizeof u atIndex:0];
+            [encoder setFragmentTexture:picture atIndex:0];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            [encoder endEncoding];
+            [commands commit];
+            [commands waitUntilCompleted];
+            assert(commands.status == MTLCommandBufferStatusCompleted);
+            [to getBytes:shown bytesPerRow:SHOWN * 4 fromRegion:MTLRegionMake2D(0, 0, SHOWN, SHOWN) mipmapLevel:0];
+            for (int i = 0; i < SHOWN * SHOWN; i++) {
+                int x = i % SHOWN, y = i / SHOWN, v = shown[i][1], low = 253, high = 255;
+                if (!white) {
+                    // Away from the edges: the white part, the clear part, and the half clear row's first line.
+                    if (y == 0 && x < SHOWN / 2 - 2) { low = 126; high = 130; }
+                    else if (y >= 4 && x < SHOWN / 2 - 2) low = 253;
+                    else if (x >= SHOWN / 2 + 2) { low = 0; high = 0; }
+                    else continue;
+                }
+                if (v < low || v > high) {
+                    fprintf(stderr, "over %s: %d at %d, %d, not %d to %d\n", white ? "white" : "black", v, x, y, low, high);
+                    return 1;
+                }
             }
+        }
     }
     return 0;
 }
